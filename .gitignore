@@ -1,2 +1,4 @@
 usage.db
 *.json
+*.log
+bin

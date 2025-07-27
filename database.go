@@ -26,8 +26,8 @@ func (s *Server) storeMetrics(metrics []UsageMetrics) error {
 
 	for i, metric := range metrics {
 		if debugEnabled() {
-			log.Printf("Upserting metric %d/%d: Model=%s, Cost=%f, InputTokens=%d, OutputTokens=%d",
-				i+1, len(metrics), metric.Model, metric.Cost, metric.InputTokens, metric.OutputTokens)
+			log.Printf("Upserting metric %d/%d: Model=%s, Cost=%f",
+				i+1, len(metrics), metric.Model, metric.Cost)
 		}
 		if err := s.upsertMetric(tx, metric); err != nil {
 			s.logEvent("db_upsert_error", map[string]interface{}{
@@ -79,25 +79,67 @@ func (s *Server) upsertMetric(tx *sql.Tx, metric UsageMetrics) error {
 		"model":         metric.Model,
 		"cost":          metric.Cost,
 		"cost_to_store": costToStore,
-		"input_tokens":  metric.InputTokens,
-		"output_tokens": metric.OutputTokens,
 		"timestamp":     metric.Timestamp,
+		"session_id":    metric.SessionID,
 	})
 	
-	// Now we can safely add the delta cost to the database
+	// Store in daily aggregation table
 	query := `
-		INSERT INTO usage (date, model, total_cost, input_tokens, output_tokens, session_count)
-		VALUES (?, ?, ?, ?, ?, 1)
+		INSERT INTO usage (date, model, total_cost, session_count)
+		VALUES (?, ?, ?, 1)
 		ON CONFLICT(date, model) DO UPDATE SET
 			total_cost = total_cost + excluded.total_cost,
-			input_tokens = input_tokens + excluded.input_tokens,
-			output_tokens = output_tokens + excluded.output_tokens,
 			session_count = session_count + 1
 	`
 	
-	_, err := tx.Exec(query, date, metric.Model, costToStore, metric.InputTokens, metric.OutputTokens)
+	if _, err := tx.Exec(query, date, metric.Model, costToStore); err != nil {
+		log.Printf("Database exec error (usage): %v", err)
+		return err
+	}
+	
+	// Store session-specific metrics if session ID is present
+	if metric.SessionID != "" {
+		sessionQuery := `
+			INSERT INTO session_metrics (session_id, timestamp, model, cost)
+			VALUES (?, ?, ?, ?)
+		`
+		if _, err := tx.Exec(sessionQuery, metric.SessionID, time.Unix(0, metric.Timestamp), 
+			metric.Model, costToStore); err != nil {
+			log.Printf("Database exec error (session_metrics): %v", err)
+			return err
+		}
+		
+		// Update session information in memory
+		if session, exists := s.sessionManager.GetSession(metric.SessionID); exists {
+			session.Model = metric.Model
+		}
+	}
+	
+	return nil
+}
+
+func (s *Server) updateSessionTotals(sessionID string) error {
+	query := `
+		UPDATE sessions 
+		SET total_cost = (
+			SELECT COALESCE(SUM(cost), 0) 
+			FROM session_metrics 
+			WHERE session_id = ?
+		),
+		models_used = (
+			SELECT GROUP_CONCAT(DISTINCT model) 
+			FROM session_metrics 
+			WHERE session_id = ?
+		)
+		WHERE session_id = ?
+	`
+	
+	_, err := s.db.Exec(query, sessionID, sessionID, sessionID)
 	if err != nil {
-		log.Printf("Database exec error: %v", err) // Always log errors
+		s.logEvent("update_session_totals_error", map[string]interface{}{
+			"session_id": sessionID,
+			"error": err.Error(),
+		})
 	}
 	return err
 }

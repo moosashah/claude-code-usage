@@ -6,7 +6,7 @@ echo "Setting up Claude Usage Tracker..."
 
 # Build the Go server
 echo "Building Go server..."
-cd "$SCRIPT_DIR" && go build -o claude-usage-tracker .
+cd "$SCRIPT_DIR" && go build -o ./bin/claude-tracker .
 if [ $? -ne 0 ]; then
     echo "Failed to build usage tracker"
     exit 1

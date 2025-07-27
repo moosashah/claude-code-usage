@@ -13,11 +13,10 @@ import (
 )
 
 type UsageMetrics struct {
-	Model        string
-	Cost         float64
-	InputTokens  int64
-	OutputTokens int64
-	Timestamp    int64
+	Model     string
+	Cost      float64
+	Timestamp int64
+	SessionID string
 }
 
 func parseOTLPMetrics(body io.Reader) ([]UsageMetrics, error) {
@@ -44,10 +43,14 @@ func parseOTLPMetricsFromBytes(data []byte) ([]UsageMetrics, error) {
 	metricsByModel := make(map[string]*UsageMetrics)
 	
 	for _, resourceMetrics := range request.GetResourceMetrics() {
-		// Log resource attributes
+		// Extract session ID from resource attributes
+		var sessionID string
 		resourceAttrs := make(map[string]string)
 		for _, attr := range resourceMetrics.GetResource().GetAttributes() {
 			resourceAttrs[attr.GetKey()] = attr.GetValue().GetStringValue()
+			if attr.GetKey() == "session.id" {
+				sessionID = attr.GetValue().GetStringValue()
+			}
 		}
 		if debugEnabled() {
 			log.Printf("Resource has %d scope metrics, attributes: %v", len(resourceMetrics.GetScopeMetrics()), resourceAttrs)
@@ -62,37 +65,20 @@ func parseOTLPMetricsFromBytes(data []byte) ([]UsageMetrics, error) {
 					log.Printf("Processing metric: %s", metric.GetName())
 				}
 				
-				// Check if this is a cost or token metric
+				// Check if this is a cost metric
 				if strings.Contains(metric.GetName(), "cost") || metric.GetName() == "cost_of_session" {
 					cost := extractCostMetric(metric)
 					if cost != nil && cost.Cost > 0 {
+						cost.SessionID = sessionID
 						key := fmt.Sprintf("%s-%d", cost.Model, cost.Timestamp)
 						if existing, ok := metricsByModel[key]; ok {
 							existing.Cost = cost.Cost
+							existing.SessionID = sessionID
 						} else {
 							metricsByModel[key] = cost
 						}
 						if debugEnabled() {
-							log.Printf("Extracted cost: Model=%s, Cost=%f", cost.Model, cost.Cost)
-						}
-					}
-				} else if strings.Contains(metric.GetName(), "token") {
-					token := extractTokenMetric(metric)
-					if token != nil {
-						key := fmt.Sprintf("%s-%d", token.Model, token.Timestamp)
-						if existing, ok := metricsByModel[key]; ok {
-							if token.InputTokens > 0 {
-								existing.InputTokens = token.InputTokens
-							}
-							if token.OutputTokens > 0 {
-								existing.OutputTokens = token.OutputTokens
-							}
-						} else {
-							metricsByModel[key] = token
-						}
-						if debugEnabled() {
-							log.Printf("Extracted tokens: Model=%s, Input=%d, Output=%d", 
-								token.Model, token.InputTokens, token.OutputTokens)
+							log.Printf("Extracted cost: Model=%s, Cost=%f, SessionID=%s", cost.Model, cost.Cost, sessionID)
 						}
 					}
 				}
@@ -164,8 +150,6 @@ func extractUsageFromMetric(metric *metricsv1.Metric) *UsageMetrics {
 	// Try to extract based on different possible metric names
 	if metricName == "cost_of_session" || strings.Contains(metricName, "cost") {
 		return extractCostMetric(metric)
-	} else if strings.HasPrefix(metricName, "tokens.") || strings.Contains(metricName, "token") {
-		return extractTokenMetric(metric)
 	} else if strings.Contains(metricName, "llm") || strings.Contains(metricName, "model") {
 		// Try to extract as cost metric for any LLM-related metrics
 		return extractCostMetric(metric)
@@ -218,49 +202,6 @@ func extractCostMetric(metric *metricsv1.Metric) *UsageMetrics {
 	return nil
 }
 
-func extractTokenMetric(metric *metricsv1.Metric) *UsageMetrics {
-	metricName := metric.GetName()
-	
-	switch data := metric.Data.(type) {
-	case *metricsv1.Metric_Sum:
-		if debugEnabled() {
-			log.Printf("Token metric '%s' has %d data points", metricName, len(data.Sum.GetDataPoints()))
-		}
-		for _, dp := range data.Sum.GetDataPoints() {
-			model := getAttributeValue(dp.GetAttributes(), "model")
-			if model == "" {
-				model = getAttributeValue(dp.GetAttributes(), "llm.model")
-			}
-			
-			// Check the 'type' attribute to determine if it's input or output tokens
-			tokenType := getAttributeValue(dp.GetAttributes(), "type")
-			
-			usage := &UsageMetrics{
-				Model:     model,
-				Timestamp: int64(dp.GetTimeUnixNano()),
-			}
-			
-			if tokenType == "input" {
-				usage.InputTokens = dp.GetAsInt()
-				if debugEnabled() {
-					log.Printf("Token data point: model=%s, input_tokens=%d", model, usage.InputTokens)
-				}
-			} else if tokenType == "output" {
-				usage.OutputTokens = dp.GetAsInt()
-				if debugEnabled() {
-					log.Printf("Token data point: model=%s, output_tokens=%d", model, usage.OutputTokens)
-				}
-			} else {
-				if debugEnabled() {
-					log.Printf("Unknown token type '%s' for model=%s", tokenType, model)
-				}
-			}
-			
-			return usage
-		}
-	}
-	return nil
-}
 
 func getAttributeValue(attributes []*commonv1.KeyValue, key string) string {
 	for _, attr := range attributes {

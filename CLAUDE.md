@@ -30,28 +30,38 @@ claude [args]
 
 ## Architecture
 
-The codebase follows a simple single-package Go architecture:
+The codebase follows a single-package Go architecture with session tracking:
 
 1. **server.go** - HTTP server that listens on port 4318 for OTLP metrics
-   - Handles graceful shutdown with signal handling
+   - Runs as a persistent daemon (single instance shared by all Claude sessions)
+   - Handles session registration and lifecycle via HTTP endpoints
    - Manages SQLite database connections
    - Routes metrics to storage
 
-2. **parser.go** - OTLP protobuf parsing logic
-   - Extracts cost_of_session and token metrics
+2. **session_manager.go** - In-memory session tracking
+   - Tracks active Claude Code sessions with unique IDs
+   - Stores session start/end times and process IDs
+   - No timeout-based detection - sessions explicitly start/end
+
+3. **parser.go** - OTLP protobuf parsing logic
+   - Extracts cost_of_session metrics
+   - Extracts session IDs from OTEL_RESOURCE_ATTRIBUTES
    - Handles both model and llm.model attribute names
    - Processes gauge and sum metric types
 
-3. **database.go** - SQLite storage layer
-   - Aggregates metrics by date and model
-   - Uses ON CONFLICT for atomic upserts
-   - Schema: date, model, total_cost, input_tokens, output_tokens, session_count
-   - **Important**: Handles cumulative cost metrics by tracking deltas between consecutive values to avoid double-counting
+4. **database.go** - SQLite storage layer
+   - Three tables:
+     - `usage`: Daily aggregated metrics by model
+     - `sessions`: Individual session tracking with totals
+     - `session_metrics`: Detailed per-session metric history
+   - Handles cumulative cost metrics by tracking deltas
+   - Updates session totals on session end
 
-4. **Shell scripts**:
+5. **Shell scripts**:
    - `setup.sh` - Builds the server and adds claude alias to shell config
-   - `claude-wrapper.sh` - Starts server, sets OTEL env vars, runs claude, then cleanly shuts down
-   - `query-usage.sh` - Simple SQLite queries to view usage data
+   - `claude-wrapper.sh` - Generates session ID, registers with server, runs claude, notifies on exit
+   - `query-usage.sh` - SQLite queries to view usage data and session history
+   - `tracker-manage.sh` - Management script to check server status, stop, restart, view logs
 
 ## Key Design Decisions
 
