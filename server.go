@@ -125,7 +125,7 @@ func (s *Server) Start(port string) error {
 	mux.HandleFunc("/sessions", s.handleListSessions)
 
 	s.httpServer = &http.Server{
-		Addr:    ":" + port,
+		Addr:    "127.0.0.1:" + port,
 		Handler: mux,
 	}
 
